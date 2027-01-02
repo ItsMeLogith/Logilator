@@ -1,0 +1,426 @@
+pub(super) mod heatmap;
+pub(super) mod kline;
+pub(super) mod ladder;
+pub(super) mod timesales;
+
+use super::{
+    ChartAction,
+    state::{Event, Message, TickMode},
+};
+use crate::{
+    connector::fetcher::{FetchCoordinator, FetchKey},
+    screen::dashboard::pane::settings::{
+        self, heatmap_shader_cfg_view, ladder_cfg_view, timesales_cfg_view,
+    },
+    widget::inspector::InspectorContent,
+};
+use data::chart::kline::indicators::manifest;
+use data::{
+    PaneSettingsSnapshot,
+    chart::{Basis, kline::SnapshotScope},
+    layout::pane::{ContentKind, Settings, VisualConfig},
+};
+use exchange::{TickerInfo, Timeframe};
+use iced::{Element, widget::pane_grid};
+use std::time::Instant;
+
+use heatmap::HeatmapContent;
+use kline::{ChartCommand, KlineChart};
+use ladder::Ladder;
+use timesales::TimeAndSales;
+
+#[derive(Default)]
+pub enum Content {
+    #[default]
+    Starter,
+    ShaderHeatmap(HeatmapContent),
+    Kline {
+        chart: Option<Box<KlineChart>>,
+        layout: Option<Box<data::chart::kline::Config>>,
+    },
+    TimeAndSales(Option<Box<TimeAndSales>>),
+    Ladder(Option<Box<Ladder>>),
+    Calculator(Box<super::Calculator>),
+}
+
+impl Content {
+    pub fn heatmap_indicator_config(
+        &self,
+    ) -> Option<&data::chart::heatmap::indicators::HeatmapIndicatorConfig> {
+        match self {
+            Self::ShaderHeatmap(heatmap) => Some(heatmap.indicator_config()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn new_kline(
+        current_content: &Content,
+        tickers: &[TickerInfo],
+        settings: &Settings,
+        ticker_store: &data::TickerStore,
+    ) -> Self {
+        if tickers.is_empty() {
+            return Content::Kline {
+                chart: None,
+                layout: None,
+            };
+        }
+
+        let basis = settings
+            .selected_basis
+            .unwrap_or(Basis::Time(Timeframe::M5));
+
+        let saved_layout = match current_content {
+            Content::Kline { chart, layout, .. } => chart
+                .as_ref()
+                .map(|chart| chart.serializable_config())
+                .or_else(|| layout.clone().map(|layout| *layout)),
+            _ => None,
+        };
+
+        let mut chart = saved_layout.as_ref().map_or_else(
+            || KlineChart::new(basis, tickers, ticker_store),
+            |layout| KlineChart::new_with_config(basis, tickers, layout, ticker_store),
+        );
+        if let Some(multiplier) = settings.tick_multiply {
+            let _ =
+                chart.apply_command(ChartCommand::SetTickMultiplier { multiplier }, ticker_store);
+        }
+        if let Content::Kline {
+            chart: Some(previous),
+            ..
+        } = current_content
+        {
+            chart.preserve_indicator_browser_state_from(previous);
+        }
+
+        Content::Kline {
+            chart: Some(Box::new(chart)),
+            layout: None,
+        }
+    }
+
+    pub(super) fn placeholder(kind: ContentKind) -> Self {
+        match kind {
+            ContentKind::Starter => Content::Starter,
+            ContentKind::CandlestickChart => Content::Kline {
+                chart: None,
+                layout: None,
+            },
+            ContentKind::ShaderHeatmap => {
+                Content::ShaderHeatmap(HeatmapContent::Parked(Default::default()))
+            }
+            ContentKind::TimeAndSales => Content::TimeAndSales(None),
+            ContentKind::Ladder => Content::Ladder(None),
+            ContentKind::Calculator => Content::Calculator(Box::default()),
+        }
+    }
+
+    pub(super) fn settings_snapshot(&self, scope: SnapshotScope) -> Option<PaneSettingsSnapshot> {
+        match self {
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => Some(
+                PaneSettingsSnapshot::Heatmap(data::chart::heatmap::SettingsSnapshot {
+                    config: chart.visual_config(),
+                    indicators: chart.indicator_config().clone(),
+                }),
+            ),
+            Content::TimeAndSales(Some(panel)) => {
+                Some(PaneSettingsSnapshot::TimeAndSales(panel.config))
+            }
+            Content::Ladder(Some(panel)) => Some(PaneSettingsSnapshot::Ladder(panel.config)),
+            Content::Kline {
+                chart: Some(chart), ..
+            } => Some(PaneSettingsSnapshot::Kline {
+                settings: Box::new(chart.settings_snapshot().for_scope(scope)),
+                selected_preset: chart.selected_preset,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn last_tick(&self) -> Option<Instant> {
+        match self {
+            Content::Kline { chart, .. } => Some(chart.as_ref()?.last_maintenance_at()),
+            Content::TimeAndSales(panel) => Some(panel.as_ref()?.last_update()),
+            Content::Ladder(panel) => Some(panel.as_ref()?.last_update()),
+            Content::Starter | Content::Calculator(_) => None,
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart.last_tick,
+            Content::ShaderHeatmap(HeatmapContent::Parked(_)) => None,
+        }
+    }
+
+    fn update_interval(&self) -> Option<u64> {
+        match self {
+            Content::Kline { .. } => Some(250),
+            Content::Ladder(_) | Content::TimeAndSales(_) => Some(100),
+            Content::ShaderHeatmap(_) | Content::Starter | Content::Calculator(_) => None,
+        }
+    }
+
+    pub(super) fn invalidate(
+        &mut self,
+        now: Instant,
+        ticker_store: &data::TickerStore,
+    ) -> Option<ChartAction> {
+        match self {
+            Content::Starter | Content::Calculator(_) => None,
+            Content::Kline { chart, .. } => chart
+                .as_mut()
+                .and_then(|chart| chart.maintain(now, ticker_store)),
+            Content::TimeAndSales(panel) => {
+                if let Some(panel) = panel {
+                    panel.invalidate(Some(now));
+                }
+                None
+            }
+            Content::Ladder(panel) => {
+                if let Some(panel) = panel {
+                    panel.invalidate(Some(now));
+                }
+                None
+            }
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.invalidate(Some(now), ticker_store)
+            }
+            Content::ShaderHeatmap(HeatmapContent::Parked(_)) => None,
+        }
+    }
+
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        ticker_store: &data::TickerStore,
+        mode: TickMode,
+    ) -> Option<ChartAction> {
+        let invalidate_interval = self.update_interval();
+        let last_tick = self.last_tick();
+
+        self.sync_from_store(ticker_store, now);
+
+        if mode == TickMode::SyncOnly {
+            return None;
+        }
+
+        match (invalidate_interval, last_tick) {
+            (Some(interval_ms), Some(previous_tick_time))
+                if interval_ms > 0
+                    && now.duration_since(previous_tick_time)
+                        >= std::time::Duration::from_millis(interval_ms) =>
+            {
+                return self.invalidate(now, ticker_store);
+            }
+            (Some(interval_ms), None) if interval_ms > 0 => {
+                return self.invalidate(now, ticker_store);
+            }
+            (None, _) => return self.invalidate(now, ticker_store),
+            _ => {}
+        }
+
+        None
+    }
+
+    pub(super) fn background_task(
+        &mut self,
+        ticker_store: &data::TickerStore,
+        fetch_coordinator: &FetchCoordinator,
+    ) -> Option<iced::Task<Event>> {
+        match self {
+            Content::Kline {
+                chart: Some(chart), ..
+            } => chart
+                .rebuild_indicators(fetch_coordinator)
+                .map(|task| task.map(Event::KlineInteraction)),
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart
+                .rebuild_heatmap(ticker_store)
+                .map(|task| task.map(Event::HeatmapBackground)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn park(&mut self) {
+        if let Content::ShaderHeatmap(heatmap) = self {
+            heatmap.park();
+        }
+    }
+
+    fn sync_from_store(&mut self, ticker_store: &data::TickerStore, now: Instant) {
+        self.sync_depth_from_store(ticker_store);
+        match self {
+            Content::Kline {
+                chart: Some(chart), ..
+            } => {
+                chart.refresh_market(ticker_store, now);
+            }
+            Content::Ladder(Some(panel)) => {
+                panel.sync_trades(ticker_store);
+            }
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.sync_trades(ticker_store);
+            }
+            Content::TimeAndSales(Some(panel)) => panel.sync_trades(ticker_store),
+            _ => {}
+        }
+    }
+
+    pub fn sync_depth_from_store(&mut self, ticker_store: &data::TickerStore) {
+        match self {
+            Self::Ladder(Some(panel)) => panel.sync_depth_from_store(ticker_store),
+            Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.sync_depth_from_store(ticker_store)
+            }
+            _ => {}
+        }
+    }
+
+    pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
+        if let Self::Kline {
+            chart: Some(chart), ..
+        } = self
+        {
+            chart.collect_active_fetch_keys(keys);
+        }
+    }
+
+    pub(super) fn change_visual_config(&mut self, config: &VisualConfig) -> bool {
+        match (self, config) {
+            (Content::ShaderHeatmap(heatmap), VisualConfig::Heatmap(config)) => {
+                if let HeatmapContent::Active(chart) = heatmap {
+                    chart.set_visual_config(*config);
+                }
+            }
+            (Content::TimeAndSales(panel), VisualConfig::TimeAndSales(config)) => {
+                if let Some(panel) = panel {
+                    panel.set_config(*config);
+                }
+            }
+            (Content::Ladder(panel), VisualConfig::Ladder(config)) => {
+                if let Some(panel) = panel {
+                    panel.config = *config;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn kind(&self) -> ContentKind {
+        match self {
+            Content::Kline { .. } => ContentKind::CandlestickChart,
+            Content::TimeAndSales(_) => ContentKind::TimeAndSales,
+            Content::Ladder(_) => ContentKind::Ladder,
+            Content::Starter => ContentKind::Starter,
+            Content::Calculator(_) => ContentKind::Calculator,
+            Content::ShaderHeatmap(_) => ContentKind::ShaderHeatmap,
+        }
+    }
+
+    pub fn update_theme(&mut self, theme: &iced_core::Theme) {
+        if let Content::ShaderHeatmap(HeatmapContent::Active(c)) = self {
+            c.update_theme(theme);
+        }
+    }
+
+    pub(super) fn initialized(&self) -> bool {
+        match self {
+            Content::ShaderHeatmap(heatmap) => matches!(heatmap, HeatmapContent::Active(_)),
+            Content::Kline { chart, .. } => chart.is_some(),
+            Content::TimeAndSales(panel) => panel.is_some(),
+            Content::Ladder(panel) => panel.is_some(),
+            Content::Starter | Content::Calculator(_) => true,
+        }
+    }
+
+    pub(super) fn indicators_view<'a>(
+        &'a self,
+        pane: pane_grid::Pane,
+        catalog: &'a manifest::State,
+    ) -> Option<Element<'a, Message>> {
+        let Self::Kline {
+            chart: Some(chart), ..
+        } = self
+        else {
+            return None;
+        };
+
+        Some(
+            chart
+                .indicator_browser_view(catalog)
+                .map(move |message| Message::PaneEvent(pane, Event::KlineInteraction(message))),
+        )
+    }
+
+    pub(super) fn pane_settings_content<'a>(
+        &'a self,
+        pane: pane_grid::Pane,
+        ticker_info: Option<TickerInfo>,
+        selected_basis: Option<Basis>,
+        timezone: data::UserTimezone,
+        fetcher: &crate::connector::fetcher::FetchCoordinator,
+    ) -> Option<InspectorContent<'a, Message>> {
+        match self {
+            Self::Kline {
+                chart: Some(chart), ..
+            } => Some(
+                chart
+                    .pane_settings_view(timezone, fetcher)
+                    .map(move |message| Message::PaneEvent(pane, Event::KlineInteraction(message))),
+            ),
+            Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                let basis = selected_basis.unwrap_or(Basis::default_heatmap_time(ticker_info));
+
+                Some(
+                    heatmap_shader_cfg_view(
+                        chart.visual_config(),
+                        basis,
+                        chart.ticker_info.exchange().venue(),
+                        chart.indicator_config(),
+                        chart.depth_distance_input(),
+                    )
+                    .map(move |message| settings_message(pane, message)),
+                )
+            }
+            Self::TimeAndSales(Some(panel)) => Some(
+                timesales_cfg_view(panel.config)
+                    .map(move |message| settings_message(pane, message)),
+            ),
+            Self::Ladder(Some(panel)) => Some(
+                ladder_cfg_view(panel.config).map(move |message| settings_message(pane, message)),
+            ),
+            Self::Starter
+            | Self::Calculator(_)
+            | Self::Kline { chart: None, .. }
+            | Self::TimeAndSales(None)
+            | Self::Ladder(None)
+            | Self::ShaderHeatmap(HeatmapContent::Parked(_)) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Content {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind())
+    }
+}
+
+impl PartialEq for Content {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Content::Starter, Content::Starter)
+                | (Content::Calculator(_), Content::Calculator(_))
+                | (Content::ShaderHeatmap(_), Content::ShaderHeatmap(_))
+                | (Content::Kline { .. }, Content::Kline { .. })
+                | (Content::TimeAndSales(_), Content::TimeAndSales(_))
+                | (Content::Ladder(_), Content::Ladder(_))
+        )
+    }
+}
+
+fn settings_message(pane: pane_grid::Pane, message: settings::Message) -> Message {
+    match message {
+        settings::Message::VisualConfigChanged { config, sync_all } => {
+            Message::VisualConfigChanged(pane, config, sync_all)
+        }
+        message => Message::PaneEvent(pane, Event::Settings(message)),
+    }
+}

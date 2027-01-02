@@ -1,0 +1,281 @@
+use super::{DragAction, LayerEffects, PointerMotion, UserInteraction};
+use crate::widget::chart::kline::{
+    KlineWidgetEvent, PANEL_SPLITTER_HEIGHT, PanelInteraction, chrome,
+    composition::PanelScaleMode,
+    layout::{LayoutHitZone, PanelLayoutTree},
+    painting::RenderRequest,
+    scene::{CursorTarget, Scene, viewport::PanelViewportView},
+};
+use crate::widget::chart::navigation;
+use data::chart::kline::HorizontalWorld;
+use data::chart::kline::viewport::PanelYValueRange;
+use iced::{Point, Vector, keyboard, mouse};
+use iced_core::mouse::click;
+
+fn horizontal_anchor(scene: &Scene, position: Point, modifiers: keyboard::Modifiers) -> f32 {
+    navigation::horizontal_anchor(
+        modifiers,
+        position.x - scene.layout.regions.plot.x,
+        scene.map_x_plot(0),
+        scene.x_axis_plot_width().max(1.0),
+    )
+}
+
+pub struct NavigationView<'a> {
+    pub viewports: PanelViewportView<'a>,
+    pub horizontal_world: HorizontalWorld,
+}
+
+impl NavigationView<'_> {
+    pub fn wheel(
+        &self,
+        delta: mouse::ScrollDelta,
+        zone: LayoutHitZone,
+        position: Point,
+        modifiers: keyboard::Modifiers,
+        scene: Option<&Scene>,
+    ) -> LayerEffects<KlineWidgetEvent> {
+        let Some(zoom) = navigation::wheel_deltas(delta) else {
+            return LayerEffects::default();
+        };
+        let Some(scene) = scene else {
+            return LayerEffects::default();
+        };
+        match zone {
+            LayoutHitZone::PanelPlot(_)
+            | LayoutHitZone::PanelXAxis(_)
+            | LayoutHitZone::BottomXAxis => {
+                if matches!(zone, LayoutHitZone::PanelPlot(_))
+                    && matches!(
+                        scene.interaction.target,
+                        CursorTarget::PanelControl { .. }
+                            | CursorTarget::CornerControl(_)
+                            | CursorTarget::Legend(_)
+                    )
+                {
+                    return LayerEffects::default();
+                }
+                if zoom.x.abs() <= f32::EPSILON {
+                    return LayerEffects::default();
+                }
+                let right_edge = scene.x_axis_plot_width().max(1.0);
+                let anchor_x = horizontal_anchor(scene, position, modifiers);
+                let world = self.horizontal_world.zoom_around_screen(
+                    scene.effective_right_x_unit(),
+                    anchor_x,
+                    right_edge,
+                    zoom.x,
+                );
+                self.horizontal_zoom_effects(world)
+            }
+            LayoutHitZone::YAxis(panel_index) => {
+                let Some(viewport) = self.viewports.panel_y_zoom_range(scene, panel_index) else {
+                    return LayerEffects::default();
+                };
+                self.y_zoom(scene, panel_index, position.y, viewport, zoom.y)
+            }
+            _ => LayerEffects::default(),
+        }
+    }
+
+    pub fn axis_reset(
+        &self,
+        zone: LayoutHitZone,
+        click_kind: Option<click::Kind>,
+    ) -> Option<LayerEffects<KlineWidgetEvent>> {
+        if click_kind != Some(click::Kind::Double) {
+            return None;
+        }
+        let event = match zone {
+            LayoutHitZone::YAxis(panel_index) => {
+                let panel_id = self.viewports.coordinates.panel_id(panel_index)?;
+                KlineWidgetEvent::PanelInteraction(PanelInteraction::YViewportReset { panel_id })
+            }
+            LayoutHitZone::PanelXAxis(_) | LayoutHitZone::BottomXAxis => {
+                KlineWidgetEvent::XAxisDoubleClick
+            }
+            _ => return None,
+        };
+        let mut effects = LayerEffects {
+            render_request: RenderRequest::All,
+            ..LayerEffects::default()
+        };
+        effects.publish(event);
+        Some(effects)
+    }
+
+    pub fn begin_axis_drag(
+        &self,
+        zone: LayoutHitZone,
+        layout: &PanelLayoutTree,
+        scene: Option<&Scene>,
+        position: Point,
+        interaction: &mut UserInteraction,
+    ) -> Option<LayerEffects<KlineWidgetEvent>> {
+        let mut effects = LayerEffects::captured(RenderRequest::None);
+        let action = match zone {
+            LayoutHitZone::Splitter(index) => DragAction::Split(index),
+            LayoutHitZone::YAxis(panel_index) => {
+                let initial_viewport = self.viewports.panel_y_zoom_range(scene?, panel_index)?;
+                let coordinates = self.viewports.coordinates;
+                let primary_panel_id = coordinates.composition.primary_panel_id();
+                let is_primary_axis = coordinates.panel_id(panel_index) == primary_panel_id;
+                let allows_primary_manual_zoom = primary_panel_id.is_some_and(|id| {
+                    !matches!(
+                        coordinates.composition.panel_effective_scale_mode(id),
+                        Some(PanelScaleMode::PercentFromBase)
+                    )
+                });
+                if is_primary_axis && allows_primary_manual_zoom {
+                    effects.publish(KlineWidgetEvent::PrimaryAutoscaleDisabled);
+                }
+                let anchor_y = layout.panel(panel_index).map_or(position.y, |panel| {
+                    layout.regions.plot.y + panel.plot.center().y
+                });
+                DragAction::YAxisScale {
+                    panel_index,
+                    anchor_y,
+                    initial_viewport,
+                }
+            }
+            LayoutHitZone::PanelXAxis(_) | LayoutHitZone::BottomXAxis => DragAction::XAxisScale {
+                anchor_x: horizontal_anchor(scene?, position, interaction.modifiers()),
+                initial_world: self.horizontal_world,
+                initial_right_unit: scene?.effective_right_x_unit(),
+            },
+            _ => return None,
+        };
+        interaction.begin_drag_candidate(position, action);
+        Some(effects)
+    }
+
+    pub fn drag(
+        &self,
+        action: DragAction,
+        motion: PointerMotion,
+        delta: Vector,
+        layout: &PanelLayoutTree,
+        scene: Option<&Scene>,
+    ) -> LayerEffects<KlineWidgetEvent> {
+        match action {
+            DragAction::XAxisScale {
+                anchor_x,
+                initial_world,
+                initial_right_unit,
+            } => {
+                let total_delta = navigation::drag_x(motion.origin.x - motion.current.x);
+                if total_delta.abs() > f32::EPSILON
+                    && let Some(scene) = scene
+                {
+                    let right_edge = scene.x_axis_plot_width().max(1.0);
+                    let world = initial_world.zoom_around_screen(
+                        initial_right_unit,
+                        anchor_x,
+                        right_edge,
+                        total_delta,
+                    );
+                    self.horizontal_zoom_effects(world)
+                } else {
+                    LayerEffects::default()
+                }
+            }
+            DragAction::Split(index) => {
+                let Some(split) =
+                    layout.split_ratio_from_cursor(motion.current.y, index, PANEL_SPLITTER_HEIGHT)
+                else {
+                    return LayerEffects::default();
+                };
+                let mut effects = LayerEffects::captured(RenderRequest::All);
+                effects.publish(KlineWidgetEvent::PanelInteraction(
+                    PanelInteraction::SplitChanged { index, split },
+                ));
+                effects
+            }
+            DragAction::YAxisScale {
+                panel_index,
+                anchor_y,
+                initial_viewport,
+            } => {
+                let scale_delta = navigation::drag_y(motion.origin.y - motion.current.y);
+                if let Some(scene) = scene {
+                    self.y_zoom(scene, panel_index, anchor_y, initial_viewport, scale_delta)
+                } else {
+                    LayerEffects::default()
+                }
+            }
+            DragAction::Pan { panel_index, .. } => {
+                self.pan(panel_index, motion.current, delta, scene)
+            }
+            _ => LayerEffects::default(),
+        }
+    }
+
+    fn pan(
+        &self,
+        panel_index: usize,
+        position: Point,
+        delta: Vector,
+        scene: Option<&Scene>,
+    ) -> LayerEffects<KlineWidgetEvent> {
+        let mut effects = LayerEffects::default();
+        if scene.is_some_and(|scene| {
+            chrome::hit_corner_control(&scene.chrome.corner_controls, position).is_some()
+        }) {
+            return effects;
+        }
+        let offset = self.horizontal_world.offset() - delta.x / self.horizontal_world.spacing();
+        if (offset - self.horizontal_world.offset()).abs() > f32::EPSILON {
+            effects.publish(KlineWidgetEvent::HorizontalOffsetChanged(offset));
+            effects.render_request = RenderRequest::All;
+        }
+        if delta.y.abs() > f32::EPSILON
+            && let Some(scene) = scene
+            && let Some(panel_id) = self.viewports.coordinates.panel_id(panel_index)
+            && let Some(range) =
+                self.viewports
+                    .panel_viewport_after_primary_y_pan(scene, panel_index, delta.y)
+        {
+            effects.publish(KlineWidgetEvent::PanelInteraction(
+                PanelInteraction::YViewportChanged { panel_id, range },
+            ));
+            effects.render_request = RenderRequest::All;
+        }
+        effects
+    }
+
+    fn y_zoom(
+        &self,
+        scene: &Scene,
+        panel_index: usize,
+        anchor_y: f32,
+        viewport: PanelYValueRange,
+        delta: f32,
+    ) -> LayerEffects<KlineWidgetEvent> {
+        let Some(panel_id) = self.viewports.coordinates.panel_id(panel_index) else {
+            return LayerEffects::default();
+        };
+        let Some(range) = self.viewports.panel_viewport_after_y_zoom(
+            scene,
+            panel_index,
+            anchor_y,
+            viewport,
+            delta,
+        ) else {
+            return LayerEffects::default();
+        };
+        let mut effects = LayerEffects::captured(RenderRequest::All);
+        effects.publish(KlineWidgetEvent::PanelInteraction(
+            PanelInteraction::YViewportChanged { panel_id, range },
+        ));
+        effects
+    }
+
+    fn horizontal_zoom_effects(&self, world: HorizontalWorld) -> LayerEffects<KlineWidgetEvent> {
+        if world == self.horizontal_world {
+            return LayerEffects::default();
+        }
+        let mut effects = LayerEffects::captured(RenderRequest::All);
+        effects.publish(KlineWidgetEvent::HorizontalWorldChanged(world));
+        effects
+    }
+}

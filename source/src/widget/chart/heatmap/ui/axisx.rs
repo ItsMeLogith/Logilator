@@ -1,0 +1,215 @@
+use crate::widget::chart::heatmap::{Message, ui::AXIS_TEXT_SIZE, view::TimeView};
+use data::config::timezone::TimeLabelKind;
+
+use iced::{Rectangle, Renderer, Theme, widget::canvas};
+use iced_core::mouse;
+
+const APPROX_CHAR_WIDTH_RATIO: f32 = 0.62;
+const DRAW_MARGIN_EXTRA_PX: f32 = 6.0;
+const TARGET_LABEL_SPACING_PX: f32 = 110.0;
+const CURSOR_LABEL_PADDING_X: f32 = 6.0;
+const CURSOR_LABEL_PADDING_Y: f32 = 3.0;
+const TICK_CURSOR_GAP_PX: f32 = 2.0;
+
+#[derive(Clone, Copy)]
+pub struct AxisXLabelCanvas<'a> {
+    pub linked_time: Option<exchange::UnixMs>,
+    pub cache: &'a iced::widget::canvas::Cache,
+    pub time: TimeView<'a>,
+    pub timezone: data::UserTimezone,
+    pub plot_bounds: Option<Rectangle>,
+    pub is_paused: bool,
+}
+
+impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        if self.time.interval_ms == 0
+            || !self.time.column_px.is_finite()
+            || self.time.column_px <= 0.0
+        {
+            return vec![];
+        }
+        let palette = theme.extended_palette();
+
+        let labels = self.cache.draw(renderer, bounds.size(), |frame| {
+            let vw = bounds.width;
+            let vh = bounds.height;
+
+            let aggr_time_ms = i64::try_from(self.time.interval_ms).unwrap_or(i64::MAX);
+            let (first, last) = self.time.label_bounds(vw, 0.0);
+            let span = last
+                .saturating_sub(first)
+                .max(0)
+                .saturating_mul(aggr_time_ms);
+            let (fmt, chars) = time_label(span);
+            let draw_margin_px = 0.5 * approx_text_width_px(chars) + DRAW_MARGIN_EXTRA_PX;
+            let (b_min, b_max) = self.time.label_bounds(vw, draw_margin_px);
+            let text_color = palette.background.base.text;
+            let y = vh * 0.5;
+
+            let suppress_cursor_label =
+                super::paused_control_hovered(self.is_paused, self.plot_bounds, cursor);
+
+            let cursor_label = if suppress_cursor_label {
+                None
+            } else {
+                self.plot_bounds
+                    .and_then(|pb| cursor.position_in(pb))
+                    .map(|p| self.time.time_at_x(p.x, vw))
+                    .or(self.linked_time)
+                    .and_then(|time| {
+                        let x_px = self.time.screen_x(time, vw);
+                        let t_ms = time.as_u64().min(i64::MAX as u64) as i64;
+
+                        if let Some(label) = self
+                            .timezone
+                            .format_with_kind(t_ms, TimeLabelKind::Crosshair { show_millis: true })
+                        {
+                            let (width, height) = {
+                                let text_w = label.chars().count() as f32 * AXIS_TEXT_SIZE * 0.67;
+                                let label_w =
+                                    (text_w + 2.0 * CURSOR_LABEL_PADDING_X).clamp(100.0, 240.0);
+                                let label_h = AXIS_TEXT_SIZE + 2.0 * CURSOR_LABEL_PADDING_Y;
+
+                                (label_w, label_h)
+                            };
+
+                            Some(CursorLabel {
+                                x_px,
+                                text: label,
+                                width,
+                                height,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+            };
+
+            let every = {
+                let px_per_bucket = f64::from(self.time.column_px).max(1e-9);
+                let rough = (TARGET_LABEL_SPACING_PX as f64 / px_per_bucket)
+                    .ceil()
+                    .max(1.0);
+                data::util::round_125(rough) as i64
+            };
+
+            let mut b = (b_min.div_euclid(every)) * every;
+            if b < b_min {
+                b += every;
+            }
+
+            while b <= b_max {
+                let x_px = self.time.label_x(b, vw);
+
+                if x_px >= -draw_margin_px && x_px <= (vw + draw_margin_px) {
+                    let t_ms = b.saturating_mul(aggr_time_ms);
+
+                    if let Some(label) = self
+                        .timezone
+                        .format_with_kind(t_ms, TimeLabelKind::Custom(fmt))
+                    {
+                        let tick_label_w = approx_text_width_px(label.chars().count());
+                        let tick_half = 0.5 * tick_label_w;
+
+                        if let Some(cursor_label) = cursor_label.as_ref() {
+                            let cursor_half = 0.5 * cursor_label.width;
+                            if (x_px + tick_half + TICK_CURSOR_GAP_PX)
+                                >= (cursor_label.x_px - cursor_half)
+                                && (x_px - tick_half - TICK_CURSOR_GAP_PX)
+                                    <= (cursor_label.x_px + cursor_half)
+                            {
+                                b = b.saturating_add(every);
+                                if every <= 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+
+                        frame.fill_text(canvas::Text {
+                            content: label,
+                            position: iced::Point::new(x_px, y),
+                            color: text_color,
+                            font: crate::style::AZERET_MONO,
+                            size: AXIS_TEXT_SIZE.into(),
+                            align_x: iced::Alignment::Center.into(),
+                            align_y: iced::Alignment::Center.into(),
+                            ..Default::default()
+                        });
+                    }
+                }
+
+                b = b.saturating_add(every);
+                if every <= 0 {
+                    break;
+                }
+            }
+
+            if let Some(cursor_label) = cursor_label
+                && cursor_label.x_px >= -draw_margin_px
+                && cursor_label.x_px <= (vw + draw_margin_px)
+                && !cursor_label.text.is_empty()
+            {
+                let label_x = (cursor_label.x_px - 0.5 * cursor_label.width)
+                    .clamp(0.0, (vw - cursor_label.width).max(0.0));
+                let label_y = 2.0;
+                frame.fill_rectangle(
+                    iced::Point::new(label_x, label_y),
+                    iced::Size {
+                        width: cursor_label.width,
+                        height: cursor_label.height,
+                    },
+                    palette.background.strong.color,
+                );
+                frame.fill_text(canvas::Text {
+                    content: cursor_label.text,
+                    position: iced::Point::new(
+                        label_x + 0.5 * cursor_label.width,
+                        label_y + 0.5 * cursor_label.height,
+                    ),
+                    color: palette.background.strong.text,
+                    size: AXIS_TEXT_SIZE.into(),
+                    font: crate::style::AZERET_MONO,
+                    align_x: iced::Alignment::Center.into(),
+                    align_y: iced::Alignment::Center.into(),
+                    ..Default::default()
+                });
+            }
+        });
+
+        vec![labels]
+    }
+}
+
+fn time_label(span_ms: i64) -> (&'static str, usize) {
+    if span_ms <= 10_000 {
+        ("%H:%M:%S%.3f", 12)
+    } else if span_ms <= 600_000 {
+        ("%H:%M:%S", 8)
+    } else if span_ms <= 86_400_000 {
+        ("%H:%M", 5)
+    } else {
+        ("%m-%d %H:%M", 11)
+    }
+}
+
+struct CursorLabel {
+    x_px: f32,
+    text: String,
+    width: f32,
+    height: f32,
+}
+
+fn approx_text_width_px(chars: usize) -> f32 {
+    chars as f32 * (AXIS_TEXT_SIZE * APPROX_CHAR_WIDTH_RATIO)
+}
