@@ -46,4 +46,3 @@ code-signed. If you got this file directly from the project owner, choose
 
 Based on Flowsurface (GPL-3.0-or-later). If you share this program, share the
 source zip with it.
-<img width="1262" height="476" alt="image" src="https://github.com/user-attachments/assets/2132003f-cecc-47e3-94b3-d198be0339a3" />
