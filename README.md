@@ -15,7 +15,7 @@
 
 ![Screenshot 1](assets/Screenshot%202027-01-02%20120528.png)
 
-![Screenshot 2](assets/image.png)
+![Screenshot 2](assets/journal.png)
 
 ## Logilator
 
