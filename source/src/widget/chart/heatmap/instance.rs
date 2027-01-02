@@ -1,0 +1,434 @@
+use crate::widget::chart::heatmap::scene::depth_grid::HeatmapPalette;
+use crate::widget::chart::heatmap::scene::pipeline::circle::CircleInstance;
+use crate::widget::chart::heatmap::scene::pipeline::rectangle::RectInstance;
+use crate::widget::chart::heatmap::view::{PriceBins, VOLUME_PROFILE_WIDTH_FRACTION, ViewWindow};
+
+use data::chart::heatmap::{Config, HeatmapTrades, ProfileKind};
+use exchange::SizeUnit;
+use exchange::UnixMs;
+use exchange::adapter::MarketKind;
+use exchange::unit::{Price, PriceStep, Qty};
+
+#[derive(Debug, Clone)]
+pub struct OverlayBuild {
+    pub circles: Vec<CircleInstance>,
+    pub rects: Vec<RectInstance>,
+
+    pub rect_depth_profile: std::ops::Range<u32>,
+    pub rect_volume: std::ops::Range<u32>,
+    pub rect_volume_profile: std::ops::Range<u32>,
+}
+
+#[derive(Default)]
+pub struct InstanceBuilder {
+    // Reusable buffers
+    volume_acc: Vec<(Qty, Qty)>,
+    volume_touched: Vec<usize>,
+    depth_profile_bid_acc: Vec<Qty>,
+    depth_profile_ask_acc: Vec<Qty>,
+    volume_profile_bid_acc: Vec<Qty>,
+    volume_profile_ask_acc: Vec<Qty>,
+
+    // Scale denominators (for external getters)
+    pub depth_profile_scale_max_qty: Option<Qty>,
+    pub volume_strip_scale_max_qty: Option<Qty>,
+    pub volume_profile_scale_max_qty: Option<Qty>,
+}
+
+impl InstanceBuilder {
+    pub fn build_instances(
+        &mut self,
+        w: &ViewWindow,
+        trades: &HeatmapTrades,
+        latest_depth: impl IntoIterator<Item = (Price, Qty, bool)>,
+        base_price: Price,
+        step: PriceStep,
+        y_anchor: Option<Price>,
+        latest_time: u64,
+        scroll_ref_bucket: i64,
+        palette: &HeatmapPalette,
+        config: &Config,
+        market_type: &MarketKind,
+        profile_kind: Option<&ProfileKind>,
+        show_volume_strip: bool,
+    ) -> OverlayBuild {
+        // Reset denoms each rebuild to avoid stale overlay labels
+        self.depth_profile_scale_max_qty = None;
+        self.volume_strip_scale_max_qty = None;
+        self.volume_profile_scale_max_qty = None;
+
+        let bins = PriceBins::new(w, base_price, step, y_anchor);
+        let circles = self.build_circles(
+            w,
+            trades,
+            bins,
+            scroll_ref_bucket,
+            palette,
+            config,
+            market_type,
+        );
+
+        let mut rects: Vec<RectInstance> = Vec::new();
+
+        self.build_depth_profile_rects(w, latest_depth, bins, palette, &mut rects);
+        let prof_end = rects.len() as u32;
+
+        if show_volume_strip {
+            self.build_volume_strip_rects(w, trades, scroll_ref_bucket, palette, &mut rects);
+        }
+        let vol_end = rects.len() as u32;
+
+        if let Some(kind) = profile_kind {
+            self.build_volume_profile_rects(
+                w,
+                trades,
+                bins,
+                latest_time,
+                kind,
+                palette,
+                &mut rects,
+            );
+        }
+        let tp_end = rects.len() as u32;
+
+        OverlayBuild {
+            circles,
+            rects,
+            rect_depth_profile: 0..prof_end,
+            rect_volume: prof_end..vol_end,
+            rect_volume_profile: vol_end..tp_end,
+        }
+    }
+
+    fn build_volume_profile_rects(
+        &mut self,
+        w: &ViewWindow,
+        trades: &HeatmapTrades,
+        bins: PriceBins,
+        latest_time: u64,
+        profile_kind: &ProfileKind,
+        palette: &HeatmapPalette,
+        rects: &mut Vec<RectInstance>,
+    ) {
+        let min_rel_y_bin = bins.index(w.lowest);
+        let max_rel_y_bin = bins.index(w.highest);
+        if max_rel_y_bin < min_rel_y_bin {
+            return;
+        }
+
+        let len = (max_rel_y_bin - min_rel_y_bin + 1) as usize;
+
+        self.volume_profile_bid_acc.resize(len, Qty::ZERO);
+        self.volume_profile_ask_acc.resize(len, Qty::ZERO);
+        self.volume_profile_bid_acc[..].fill(Qty::ZERO);
+        self.volume_profile_ask_acc[..].fill(Qty::ZERO);
+
+        let mut max_total = Qty::ZERO;
+
+        let latest_profile_time = latest_time.min(w.latest_vis);
+
+        let (earliest_profile_time, latest_profile_time) = match profile_kind {
+            ProfileKind::VisibleRange => (w.earliest, w.latest_vis),
+            ProfileKind::FixedWindow(datapoints) => {
+                let aggr = w.aggr_time.max(1);
+                let last_bucket = latest_profile_time / aggr * aggr;
+                let span = (datapoints.saturating_sub(1) as u64).saturating_mul(aggr);
+                (last_bucket.saturating_sub(span), latest_profile_time)
+            }
+        };
+
+        if latest_profile_time < earliest_profile_time {
+            return;
+        }
+
+        for (_time, dp) in trades
+            .datapoints
+            .range(UnixMs::new(earliest_profile_time)..=UnixMs::new(latest_profile_time))
+        {
+            for t in dp.grouped_trades.iter() {
+                let rel_y_bin = bins.index(t.price);
+                let idx = rel_y_bin - min_rel_y_bin;
+                if idx < 0 || idx >= len as i64 {
+                    continue;
+                }
+
+                let i = idx as usize;
+                if t.is_sell {
+                    self.volume_profile_ask_acc[i] += t.qty;
+                } else {
+                    self.volume_profile_bid_acc[i] += t.qty;
+                }
+
+                let total = self.volume_profile_bid_acc[i] + self.volume_profile_ask_acc[i];
+                max_total = max_total.max(total);
+            }
+        }
+
+        if max_total.is_zero() {
+            return;
+        }
+
+        let max_total_f32 = max_total.to_f32_lossy();
+        self.volume_profile_scale_max_qty = Some(max_total);
+
+        for i in 0..len {
+            let rel_y_bin = min_rel_y_bin + i as i64;
+            let y_px = bins.center(rel_y_bin);
+
+            let buy_qty = self.volume_profile_bid_acc[i];
+            let sell_qty = self.volume_profile_ask_acc[i];
+            let sell_w = sell_qty.to_f32_lossy() / max_total_f32 * VOLUME_PROFILE_WIDTH_FRACTION;
+            let buy_w = buy_qty.to_f32_lossy() / max_total_f32 * VOLUME_PROFILE_WIDTH_FRACTION;
+
+            if sell_w > 0.0 {
+                rects.push(RectInstance::volume_profile_split_bar(
+                    y_px,
+                    sell_w,
+                    0.0,
+                    w,
+                    palette.sell_rgb,
+                ));
+            }
+
+            if buy_w > 0.0 {
+                rects.push(RectInstance::volume_profile_split_bar(
+                    y_px,
+                    buy_w,
+                    sell_w,
+                    w,
+                    palette.buy_rgb,
+                ));
+            }
+        }
+    }
+
+    fn build_circles(
+        &self,
+        w: &ViewWindow,
+        trades: &HeatmapTrades,
+        bins: PriceBins,
+        ref_bucket: i64,
+        palette: &HeatmapPalette,
+        config: &Config,
+        market_type: &MarketKind,
+    ) -> Vec<CircleInstance> {
+        let mut visible = vec![];
+        let mut max_qty = Qty::ZERO;
+        let size_in_quote_ccy = exchange::unit::qty::volume_size_unit() == SizeUnit::Quote;
+        let trade_size_filter = config.trade_size_filter.max(0.0);
+
+        for (bucket_time, dp) in trades
+            .datapoints
+            .range(UnixMs::new(w.earliest)..=UnixMs::new(w.latest_vis))
+        {
+            let bucket = (bucket_time.as_u64() / w.aggr_time) as i64;
+
+            for trade in dp.grouped_trades.iter() {
+                if trade.price < w.lowest || trade.price > w.highest {
+                    continue;
+                }
+
+                max_qty = max_qty.max(trade.qty);
+
+                let trade_size =
+                    market_type.qty_in_quote_value(trade.qty, trade.price, size_in_quote_ccy);
+                if trade_size as f32 <= trade_size_filter {
+                    continue;
+                }
+
+                visible.push((bucket, trade));
+            }
+        }
+
+        if max_qty.is_zero() || visible.is_empty() {
+            return vec![];
+        }
+
+        let mut out = Vec::with_capacity(visible.len());
+        for (bucket, trade) in visible {
+            out.push(CircleInstance::from_trade(
+                trade,
+                bucket,
+                ref_bucket,
+                bins.center(bins.index(trade.price)),
+                palette,
+                max_qty,
+                config.trade_bubbles,
+            ));
+        }
+
+        out
+    }
+
+    fn build_depth_profile_rects(
+        &mut self,
+        w: &ViewWindow,
+        latest_depth: impl IntoIterator<Item = (Price, Qty, bool)>,
+        bins: PriceBins,
+        palette: &HeatmapPalette,
+        rects: &mut Vec<RectInstance>,
+    ) {
+        if w.depth_profile_max_width <= 0.0 {
+            return;
+        }
+
+        let min_rel_y_bin = bins.index(w.lowest);
+        let max_rel_y_bin = bins.index(w.highest);
+        if max_rel_y_bin < min_rel_y_bin {
+            return;
+        }
+
+        let len = (max_rel_y_bin - min_rel_y_bin + 1) as usize;
+
+        self.depth_profile_bid_acc.resize(len, Qty::ZERO);
+        self.depth_profile_ask_acc.resize(len, Qty::ZERO);
+        self.depth_profile_bid_acc[..].fill(Qty::ZERO);
+        self.depth_profile_ask_acc[..].fill(Qty::ZERO);
+
+        let mut max_qty = Qty::ZERO;
+
+        for (price, qty, is_bid) in latest_depth {
+            if price < w.lowest || price > w.highest {
+                continue;
+            }
+
+            let rel_y_bin = bins.index(price);
+            let idx = rel_y_bin - min_rel_y_bin;
+            if idx < 0 || idx >= len as i64 {
+                continue;
+            }
+
+            let i = idx as usize;
+            let v = if is_bid {
+                &mut self.depth_profile_bid_acc[i]
+            } else {
+                &mut self.depth_profile_ask_acc[i]
+            };
+
+            *v += qty;
+            max_qty = max_qty.max(*v);
+        }
+
+        if max_qty.is_zero() {
+            return;
+        }
+
+        self.depth_profile_scale_max_qty = Some(max_qty);
+
+        for i in 0..len {
+            let rel_y_bin = min_rel_y_bin + i as i64;
+            let y = bins.center(rel_y_bin);
+
+            for (is_bid, qty) in [
+                (true, self.depth_profile_bid_acc[i]),
+                (false, self.depth_profile_ask_acc[i]),
+            ] {
+                if !qty.is_zero() {
+                    rects.push(RectInstance::depth_profile_bar(
+                        y, qty, max_qty, is_bid, w, palette,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn build_volume_strip_rects(
+        &mut self,
+        w: &ViewWindow,
+        trades: &HeatmapTrades,
+        ref_bucket: i64,
+        palette: &HeatmapPalette,
+        rects: &mut Vec<RectInstance>,
+    ) {
+        if w.volume_area_max_height <= 0.0 {
+            return;
+        }
+        let cols_per_x_bin = super::scene::pipeline::rectangle::bar_buckets(w.column_width_px);
+
+        let start_bucket = (w.earliest / w.aggr_time) as i64;
+        let latest_bucket = (w.latest_vis / w.aggr_time) as i64;
+
+        let min_x_bin = start_bucket.div_euclid(cols_per_x_bin);
+        let max_x_bin = latest_bucket.div_euclid(cols_per_x_bin);
+        if max_x_bin < min_x_bin {
+            return;
+        }
+
+        // Accumulate buy/sell volumes into bins
+        let bins_len = (max_x_bin - min_x_bin + 1) as usize;
+        self.volume_acc.resize(bins_len, (Qty::ZERO, Qty::ZERO));
+        self.volume_acc
+            .iter_mut()
+            .for_each(|e| *e = (Qty::ZERO, Qty::ZERO));
+        self.volume_touched.clear();
+
+        for (time, dp) in trades
+            .datapoints
+            .range(UnixMs::new(w.earliest)..=UnixMs::new(w.latest_vis))
+        {
+            let bucket = (time.as_u64() / w.aggr_time) as i64;
+            let x_bin = bucket.div_euclid(cols_per_x_bin);
+            let idx = (x_bin - min_x_bin) as usize;
+
+            if idx >= bins_len {
+                continue;
+            }
+
+            let (buy, sell) = dp.buy_sell;
+            if buy.is_zero() && sell.is_zero() {
+                continue;
+            }
+
+            let e = &mut self.volume_acc[idx];
+            let was_zero = e.0.is_zero() && e.1.is_zero();
+            e.0 += buy;
+            e.1 += sell;
+            if was_zero {
+                self.volume_touched.push(idx);
+            }
+        }
+
+        if self.volume_touched.is_empty() {
+            return;
+        }
+
+        self.volume_touched.sort_unstable();
+        self.volume_touched.dedup();
+
+        // Find max total volume
+        let mut max_total = Qty::ZERO;
+        for &idx in &self.volume_touched {
+            let (buy, sell) = self.volume_acc[idx];
+            max_total = max_total.max(buy + sell);
+        }
+        if max_total.is_zero() {
+            return;
+        }
+
+        self.volume_strip_scale_max_qty = Some(max_total);
+
+        // Build rectangle instances
+        for &idx in &self.volume_touched {
+            let (buy, sell) = self.volume_acc[idx];
+            let total_qty = buy + sell;
+            if total_qty.is_zero() {
+                continue;
+            }
+
+            let x_bin = min_x_bin + idx as i64;
+            let start_bucket = x_bin * cols_per_x_bin;
+            let end_bucket_excl = (start_bucket + cols_per_x_bin).min(latest_bucket + 1);
+            if end_bucket_excl <= start_bucket {
+                continue;
+            }
+
+            let x0_bin = (start_bucket - ref_bucket).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let x1_bin =
+                (end_bucket_excl - ref_bucket).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
+            rects.push(RectInstance::volume_bar(
+                buy, sell, max_total, x0_bin, x1_bin, w, palette,
+            ));
+        }
+    }
+}

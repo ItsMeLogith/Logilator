@@ -1,0 +1,25 @@
+1 ICON "../../../assets/app-icon/logilator.ico"
+1 24 "flowsurface.manifest"
+
+1 VERSIONINFO
+FILEVERSION 6,0,0,0
+PRODUCTVERSION 6,0,0,0
+FILEOS 0x4
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904e4"
+        BEGIN
+            VALUE "FileDescription", "Logilator\0"
+            VALUE "FileVersion", "6.0.0\0"
+            VALUE "ProductName", "Logilator\0"
+            VALUE "ProductVersion", "6.0.0\0"
+            VALUE "OriginalFilename", "Logilator.exe\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1252
+    END
+END

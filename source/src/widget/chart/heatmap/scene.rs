@@ -1,0 +1,269 @@
+pub mod camera;
+pub mod cell;
+pub mod depth_grid;
+pub mod indicator;
+pub mod pipeline;
+mod uniform;
+
+use super::Message;
+use super::instance::OverlayBuild;
+use crate::window::PixelRatio;
+use cell::Cell;
+pub use cell::ZoomAxis;
+use exchange::unit::{Price, PriceStep};
+use pipeline::Pipeline;
+use uniform::ParamsUniform;
+
+use iced::Rectangle;
+use iced::mouse;
+use iced::wgpu;
+use iced::widget::shader::{self, Viewport};
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct HeatmapColumnCpu {
+    pub x: u32,              // ring x index to update
+    pub bid_col: Arc<[u32]>, // len == height
+    pub ask_col: Arc<[u32]>, // len == height
+}
+
+#[derive(Clone, Debug)]
+pub enum HeatmapUpload {
+    Full {
+        width: u32,
+        height: u32,
+        bid: Arc<[u32]>, // len == width*height
+        ask: Arc<[u32]>, // len == width*height
+    },
+    Cols {
+        width: u32,
+        height: u32,
+        cols: Arc<[HeatmapColumnCpu]>,
+    },
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Scene {
+    pub(super) id: u64,
+
+    overlays: Option<Arc<OverlayBuild>>,
+    overlay_gen: u64,
+
+    pub camera: camera::Camera,
+    pub params: ParamsUniform,
+
+    heatmap_tex_gen: u64,
+    heatmap_upload: Option<HeatmapUpload>,
+    uploaded_generation: Arc<AtomicU64>,
+
+    pub cell: cell::Cell,
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Self {
+            id: next_scene_id(),
+            overlays: None,
+            overlay_gen: 0,
+            camera: camera::Camera::default(),
+            params: ParamsUniform::default(),
+            heatmap_tex_gen: 1,
+            heatmap_upload: None,
+            uploaded_generation: Arc::new(AtomicU64::new(1)),
+            cell: Cell::default(),
+        }
+    }
+
+    pub(crate) fn upload_pending(&self) -> bool {
+        let uploaded = self.uploaded_generation.load(Ordering::Acquire);
+        uploaded != 0 && self.heatmap_upload.is_some() && uploaded < self.heatmap_tex_gen
+    }
+
+    pub(crate) fn has_depth_upload(&self) -> bool {
+        self.heatmap_upload.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.hide();
+        self.heatmap_upload = None;
+    }
+
+    pub fn hide(&mut self) {
+        self.overlays = None;
+    }
+
+    pub(crate) fn set_overlays(&mut self, built: OverlayBuild) {
+        self.overlays = Some(Arc::new(built));
+        self.overlay_gen = self.overlay_gen.wrapping_add(1);
+    }
+
+    /// Is the *profile start boundary* (chart x=0) visible on screen?
+    /// Uses the camera's full chart->screen mapping (includes right_pad_frac).
+    #[inline]
+    pub fn profile_start_visible_x0(&self, viewport_size: iced::Size) -> bool {
+        let [vw_px, vh_px] = viewport_size.into();
+
+        if !vw_px.is_finite() || vw_px <= 1.0 || !vh_px.is_finite() || vh_px <= 1.0 {
+            return true;
+        }
+
+        (0.0..=vw_px).contains(&self.camera.chart_to_screen_x(0.0, vw_px))
+    }
+
+    /// Pulls an upload from the grid and schedules it on the scene.
+    /// Returns `true` if a full texture upload was scheduled.
+    pub fn sync_heatmap_upload_from_grid(
+        &mut self,
+        grid: &mut depth_grid::GridRing,
+        force_full: bool,
+    ) -> bool {
+        if force_full {
+            grid.force_full_upload();
+        }
+
+        // A slow or hidden window can receive several snapshots between draws.
+        // Keep changes in the ring until prepare() submits the outstanding upload.
+        let uploaded = self.uploaded_generation.load(Ordering::Acquire);
+        if uploaded == 0 {
+            // The renderer lost its texture. Start it from the complete CPU ring.
+            grid.force_full_upload();
+            self.uploaded_generation
+                .store(self.heatmap_tex_gen, Ordering::Release);
+        } else if !grid.is_full_dirty() && self.upload_pending() {
+            return false;
+        }
+
+        let Some(upload) = grid.upload_to_scene() else {
+            return false;
+        };
+
+        let is_full = matches!(&upload, HeatmapUpload::Full { .. });
+        self.heatmap_tex_gen = self.heatmap_tex_gen.wrapping_add(1);
+        self.heatmap_upload = Some(upload);
+        is_full
+    }
+
+    pub fn zoom_at(&mut self, axis: ZoomAxis, target: f32, anchor: f32, size: iced::Size) -> bool {
+        if !target.is_finite()
+            || target <= 0.
+            || !anchor.is_finite()
+            || !size.width.is_finite()
+            || !size.height.is_finite()
+            || size.width <= 1.
+            || size.height <= 1.
+        {
+            return false;
+        }
+        let ratio = self.cell.resize(axis, target);
+        if ratio == 1.0 {
+            return false;
+        }
+
+        let (index, coordinate) = match axis {
+            ZoomAxis::Horizontal => (0, self.camera.screen_to_chart_x(anchor, size.width)),
+            ZoomAxis::Vertical => (1, self.camera.screen_to_chart_y(anchor, size.height)),
+        };
+        self.camera.offset_px[index] += coordinate * (ratio - 1.0);
+        true
+    }
+
+    pub fn price_view(&self, base: Price, step: PriceStep) -> super::view::PriceView<'_> {
+        super::view::PriceView {
+            camera: &self.camera,
+            base,
+            step,
+            row_h: self.cell.height_px(),
+        }
+    }
+
+    pub fn price_at_center(&self, base: Price, step: PriceStep) -> Option<Price> {
+        self.price_view(base, step).center_price()
+    }
+}
+
+impl shader::Program<Message> for Scene {
+    type State = ();
+    type Primitive = Primitive;
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        _cursor: mouse::Cursor,
+        _bounds: Rectangle,
+    ) -> Self::Primitive {
+        let mut params = self.params;
+        params.set_cell_px(self.cell.width_px(), self.cell.height_px());
+        Primitive {
+            id: self.id,
+            camera: self.camera,
+            params,
+            overlays: self.overlays.clone(),
+            overlay_gen: self.overlay_gen,
+            heatmap_upload: self
+                .heatmap_upload
+                .clone()
+                .map(|upload| (self.heatmap_tex_gen, upload)),
+            uploaded_generation: self.uploaded_generation.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Primitive {
+    id: u64,
+    camera: camera::Camera,
+    params: ParamsUniform,
+
+    overlays: Option<Arc<OverlayBuild>>,
+    overlay_gen: u64,
+    heatmap_upload: Option<(u64, HeatmapUpload)>,
+    uploaded_generation: Arc<AtomicU64>,
+}
+
+impl shader::Primitive for Primitive {
+    type Pipeline = Pipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bounds: &Rectangle,
+        viewport: &Viewport,
+    ) {
+        let cam_u = self
+            .camera
+            .to_uniform(*bounds, PixelRatio::from_product(viewport.scale_factor()));
+
+        pipeline.prepare_scene(device, queue, self, cam_u);
+    }
+
+    fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        if let Some(built) = &self.overlays {
+            pipeline.draw_ordered(self.id, pass, built);
+        }
+        true
+    }
+}
+
+impl shader::Pipeline for Pipeline {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Pipeline {
+        Self::new(device, queue, format)
+    }
+
+    fn trim(&mut self) {
+        self.trim_pipeline_cache();
+    }
+}
+
+fn next_scene_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}

@@ -1,0 +1,10 @@
+[package]
+name = "logilator-core"
+version = "0.1.0"
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Logilator position sizing: risk-based quantity, leverage, fees and liquidation check"
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
